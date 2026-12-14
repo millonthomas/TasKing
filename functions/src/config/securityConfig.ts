@@ -9,8 +9,8 @@ export interface SecurityRuntimeConfig {
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
-  'https://tasking-app-tm26.web.app',
-  'https://tasking-app-tm26.firebaseapp.com',
+  'https://atlantean-force-489810-a5.web.app',
+  'https://atlantean-force-489810-a5.firebaseapp.com',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:5000'

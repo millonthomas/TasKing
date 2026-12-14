@@ -66,7 +66,7 @@ flowchart LR
 
 ## 3. Infrastructure Google Cloud & Firebase
 
-- **Projet GCP / Firebase** : Créé spécifiquement pour TasKing (`tasking-app-<suffixe>` — ID exact renseigné dès provisionnement).
+- **Projet GCP / Firebase** : `atlantean-force-489810-a5` (renommé **TasKing** — 3 anciens projets inutilisés `gen-lang-client-*` supprimés).
 - **Région principale** : `europe-west1` (Belgique) pour Cloud Firestore et Cloud Functions Gen 2 (latence minimale depuis la France + conformité RGPD).
 - **Services activés** :
   - Firebase Authentication (Google Sign-In)
