@@ -1,0 +1,361 @@
+openapi: 3.1.0
+info:
+  title: TasKing REST API
+  version: 1.0.0
+  description: >
+    API REST sécurisée de TasKing permettant aux applications clientes (Web, Android),
+    aux applications tierces et aux agents IA de gérer les tâches, catégories,
+    sous-tâches, configurations de widgets et la synchronisation Google Calendar.
+servers:
+  - url: https://europe-west1-{projectId}.cloudfunctions.net/api/v1
+    description: Production Firebase Cloud Functions Gen 2
+    variables:
+      projectId:
+        default: tasking-app
+  - url: http://127.0.0.1:5001/{projectId}/europe-west1/api/v1
+    description: Local Firebase Emulator Suite
+    variables:
+      projectId:
+        default: tasking-app
+
+security:
+  - FirebaseBearerAuth: []
+  - PersonalApiKeyAuth: []
+
+components:
+  securitySchemes:
+    FirebaseBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Jeton ID Firebase Authentication (requis pour la gestion des clés API et Google Calendar).
+    PersonalApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Clé API personnelle générée depuis TasKing (format tk_live_...), idéale pour les agents IA et automatisations.
+
+  schemas:
+    Priority:
+      type: string
+      enum: [low, medium, high, urgent]
+    TaskType:
+      type: string
+      enum: [deadline, scheduled, flexible]
+    TaskStatus:
+      type: string
+      enum: [todo, in_progress, completed, archived]
+    CompletionMode:
+      type: string
+      enum: [percentage, binary]
+    Subtask:
+      type: object
+      required: [id, title, isCompleted, order]
+      properties:
+        id: { type: string }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        isCompleted: { type: boolean }
+        order: { type: integer, minimum: 0 }
+    RecurrenceRule:
+      type: object
+      required: [frequency, interval]
+      properties:
+        frequency: { type: string, enum: [daily, weekly, monthly, custom_days] }
+        interval: { type: integer, minimum: 1, maximum: 365 }
+        daysOfWeek:
+          type: array
+          items: { type: integer, minimum: 0, maximum: 6 }
+    ReminderConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        offsetMinutesBefore: { type: integer, minimum: 0, maximum: 43200 }
+        preferredTimeOfDay: { type: string, pattern: "^([01]\\d|2[0-3]):[0-5]\\d$" }
+        snoozedUntil: { type: string, format: date-time, nullable: true }
+    Task:
+      type: object
+      required: [id, title, type, priority, status, completionPercentage, isCompleted, autoCompletionFromSubtasks, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, maxLength: 5000 }
+        type: { $ref: '#/components/schemas/TaskType' }
+        categoryId: { type: string, nullable: true }
+        priority: { $ref: '#/components/schemas/Priority' }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        subtasks:
+          type: array
+          items: { $ref: '#/components/schemas/Subtask' }
+        autoCompletionFromSubtasks: { type: boolean }
+        deadlineAt: { type: string, format: date-time, nullable: true }
+        hasDeadlineTime: { type: boolean }
+        estimatedDurationMinutes: { type: integer, minimum: 1, nullable: true }
+        startAt: { type: string, format: date-time, nullable: true }
+        endAt: { type: string, format: date-time, nullable: true }
+        isAllDay: { type: boolean }
+        completionMode: { $ref: '#/components/schemas/CompletionMode' }
+        completionPercentage: { type: integer, minimum: 0, maximum: 100 }
+        isCompleted: { type: boolean }
+        isRecurring: { type: boolean }
+        recurrenceRule:
+          oneOf:
+            - { $ref: '#/components/schemas/RecurrenceRule' }
+            - { type: "null" }
+        personalGoalDate: { type: string, format: date-time, nullable: true }
+        streakCount: { type: integer, minimum: 0 }
+        bestStreak: { type: integer, minimum: 0 }
+        reminderConfig:
+          oneOf:
+            - { $ref: '#/components/schemas/ReminderConfig' }
+            - { type: "null" }
+        calendarEventId: { type: string, nullable: true }
+        calendarSyncStatus: { type: string, enum: [synced, pending, error, not_applicable] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time, nullable: true }
+    Category:
+      type: object
+      required: [id, name, color, order, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        color: { type: string, pattern: "^#[0-9A-Fa-f]{6}$" }
+        icon: { type: string, maxLength: 40 }
+        order: { type: integer, minimum: 0 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    WidgetConfig:
+      type: object
+      required: [id, name, selectedCategoryIds, selectedTaskIds, excludedTaskIds, includeCompleted, groupBy]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        selectedCategoryIds:
+          type: array
+          items: { type: string }
+        selectedTaskIds:
+          type: array
+          items: { type: string }
+        excludedTaskIds:
+          type: array
+          items: { type: string }
+        includeCompleted: { type: boolean }
+        groupBy: { type: string, enum: [urgency, category, type, none] }
+        androidAppWidgetId: { type: integer, nullable: true }
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        details: { type: object }
+
+paths:
+  /health:
+    get:
+      summary: Vérifier l'état de l'API
+      security: []
+      responses:
+        '200':
+          description: API opérationnelle
+  /openapi.json:
+    get:
+      summary: Récupérer la spécification OpenAPI 3.1 (pour intégration IA)
+      security: []
+      responses:
+        '200':
+          description: Document OpenAPI JSON
+  /tasks:
+    get:
+      summary: Lister les tâches de l'utilisateur (avec filtres et recherche)
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/TaskStatus' }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/TaskType' }
+        - name: categoryId
+          in: query
+          schema: { type: string }
+        - name: priority
+          in: query
+          schema: { $ref: '#/components/schemas/Priority' }
+        - name: search
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Liste triée des tâches
+    post:
+      summary: Créer une nouvelle tâche (deadline, scheduled ou flexible)
+      responses:
+        '201':
+          description: Tâche créée
+  /tasks/{taskId}:
+    get:
+      summary: Récupérer le détail d'une tâche
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Détail de la tâche
+    patch:
+      summary: Mettre à jour une tâche
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tâche mise à jour
+    delete:
+      summary: Supprimer une tâche
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Tâche supprimée
+  /tasks/{taskId}/complete:
+    post:
+      summary: Marquer une tâche terminée (gère automatiquement les récurrences et streaks)
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Tâche complétée ou cycle suivant généré
+  /tasks/{taskId}/progress:
+    patch:
+      summary: Mettre à jour le pourcentage de complétion ou les sous-tâches
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Progression mise à jour
+  /categories:
+    get:
+      summary: Lister les catégories
+      responses:
+        '200':
+          description: Liste des catégories
+    post:
+      summary: Créer une catégorie
+      responses:
+        '201':
+          description: Catégorie créée
+  /categories/{categoryId}:
+    patch:
+      summary: Modifier une catégorie
+      parameters:
+        - name: categoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Catégorie mise à jour
+    delete:
+      summary: Supprimer une catégorie
+      parameters:
+        - name: categoryId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Catégorie supprimée
+  /widgets:
+    get:
+      summary: Lister les configurations de widgets
+      responses:
+        '200':
+          description: Liste des widgets configurés
+    post:
+      summary: Créer une configuration de widget
+      responses:
+        '201':
+          description: Widget configuré
+  /widgets/{widgetId}/resolved-tasks:
+    get:
+      summary: Obtenir les tâches filtrées et triées prêtes à afficher dans un widget
+      parameters:
+        - name: widgetId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Liste organisée des tâches du widget
+  /api-keys:
+    get:
+      summary: Lister les clés API personnelles (métadonnées uniquement, sans secret)
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '200':
+          description: Liste des clés API
+    post:
+      summary: Générer une nouvelle clé API personnelle (le secret n'est retourné qu'une seule fois)
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '201':
+          description: Clé API générée
+  /api-keys/{keyId}:
+    delete:
+      summary: Révoquer immédiatement une clé API
+      security:
+        - FirebaseBearerAuth: []
+      parameters:
+        - name: keyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Clé révoquée
+  /calendar/status:
+    get:
+      summary: État de la connexion et synchronisation Google Calendar
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '200':
+          description: Statut Google Calendar
+  /calendar/connect:
+    post:
+      summary: Échanger un code OAuth Google Calendar et stocker le refresh token chiffré
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '200':
+          description: Google Calendar connecté
+  /calendar/sync:
+    post:
+      summary: Déclencher une synchronisation bidirectionnelle TasKing <-> Google Calendar
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '200':
+          description: Résumé de synchronisation
+  /calendar/disconnect:
+    post:
+      summary: Déconnecter Google Calendar et supprimer les jetons chiffrés
+      security:
+        - FirebaseBearerAuth: []
+      responses:
+        '200':
+          description: Google Calendar déconnecté
