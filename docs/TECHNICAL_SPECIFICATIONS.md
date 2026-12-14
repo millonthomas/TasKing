@@ -210,3 +210,4 @@ Les deux applications partagent les mêmes jetons visuels pour garantir une cont
 | Version | Date | Auteur | Modifications |
 | :--- | :--- | :--- | :--- |
 | `1.0.0` | 2026-12-14 | Agent | Création initiale des spécifications techniques complètes (Option 4 Native Web + Native Android + REST API IA + Cloud Functions Gen 2 + Google Calendar bidirectionnel). |
+| `1.1.0` | 2026-12-14 | Agent | Implémentation complète du monorepo (`shared/`, `functions/`, `web/`, `android/`, `firestore.rules`, `tests/firestore-rules/`), validation des tests unitaires, d'intégration REST API, de sécurité Firestore Emulator et E2E Playwright (Edge). |
