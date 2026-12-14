@@ -1,4 +1,5 @@
 import {
+  GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
@@ -19,7 +20,9 @@ interface AuthContextValue {
   user: AppUser | null;
   loading: boolean;
   error: string | null;
+  googleAccessToken: string | null;
   signInWithGoogle: () => Promise<void>;
+  requestGoogleCalendarAccessToken: () => Promise<string | null>;
   signInLocalAccount: (email: string, displayName: string) => void;
   logout: () => Promise<void>;
 }
@@ -44,18 +47,22 @@ function mapFirebaseUser(firebaseUser: User): AppUser {
 
 /**
  * Input: children - React subtree.
- * Output: AuthContext provider managing Google Sign-In and isolated local demo accounts.
- * Goal: Enforce mandatory account authentication and strict data isolation per Google account.
+ * Output: AuthContext provider managing Google Sign-In, in-memory Google Calendar OAuth token, and isolated local accounts.
+ * Goal: Enforce mandatory account authentication, strict isolation per Google account, and secure session-only OAuth tokens.
  */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
 
   useEffect(() => {
     if (firebaseServices.isConfigured && firebaseServices.auth) {
       return onAuthStateChanged(firebaseServices.auth, (firebaseUser) => {
         setUser(firebaseUser ? mapFirebaseUser(firebaseUser) : null);
+        if (!firebaseUser) {
+          setGoogleAccessToken(null);
+        }
         setLoading(false);
       });
     }
@@ -76,13 +83,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setError(null);
     if (firebaseServices.isConfigured && firebaseServices.auth && firebaseServices.googleProvider) {
       try {
-        await signInWithPopup(firebaseServices.auth, firebaseServices.googleProvider);
+        const result = await signInWithPopup(firebaseServices.auth, firebaseServices.googleProvider);
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (credential?.accessToken) {
+          setGoogleAccessToken(credential.accessToken);
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Échec de la connexion Google.');
       }
       return;
     }
     signInLocalAccount('millon.thomas28@gmail.com', 'Thomas');
+  }
+
+  /**
+   * Input: None.
+   * Output: Valid Google OAuth access token with Calendar scope (held in memory only), or null in local demo mode.
+   * Goal: Acquire or refresh a Google Calendar OAuth token securely when the user initiates Calendar synchronization.
+   */
+  async function requestGoogleCalendarAccessToken(): Promise<string | null> {
+    if (!firebaseServices.isConfigured || !firebaseServices.auth || !firebaseServices.googleProvider) {
+      return null;
+    }
+    if (googleAccessToken) {
+      return googleAccessToken;
+    }
+    const result = await signInWithPopup(firebaseServices.auth, firebaseServices.googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const freshToken = credential?.accessToken ?? null;
+    if (freshToken) {
+      setGoogleAccessToken(freshToken);
+    }
+    return freshToken;
   }
 
   function signInLocalAccount(email: string, displayName: string): void {
@@ -100,6 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function logout(): Promise<void> {
+    setGoogleAccessToken(null);
     if (firebaseServices.isConfigured && firebaseServices.auth) {
       await signOut(firebaseServices.auth);
     }
@@ -109,7 +142,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, error, signInWithGoogle, signInLocalAccount, logout }}
+      value={{
+        user,
+        loading,
+        error,
+        googleAccessToken,
+        signInWithGoogle,
+        requestGoogleCalendarAccessToken,
+        signInLocalAccount,
+        logout
+      }}
     >
       {children}
     </AuthContext.Provider>

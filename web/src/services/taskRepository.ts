@@ -72,10 +72,15 @@ export async function saveTask(uid: string, task: Task): Promise<Task> {
     (normalized.type === 'deadline' && Boolean(normalized.deadlineAt)) ||
     (normalized.type === 'flexible' && Boolean(normalized.personalGoalDate));
 
+  const isFromCalendarSync = task.lastSyncSource === 'calendar';
   const readyTask: Task = {
     ...normalized,
-    calendarSyncStatus: hasCalendarDate ? 'pending' : 'not_applicable',
-    lastSyncSource: 'app'
+    calendarSyncStatus: isFromCalendarSync
+      ? task.calendarSyncStatus
+      : hasCalendarDate
+        ? 'pending'
+        : 'not_applicable',
+    lastSyncSource: isFromCalendarSync ? 'calendar' : 'app'
   };
 
   if (firebaseServices.isConfigured && firebaseServices.db) {

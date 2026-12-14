@@ -20,6 +20,10 @@ import {
   saveWidgetConfig,
   subscribeToWidgets
 } from './services/widgetRepository';
+import {
+  deleteCalendarEventInBrowser,
+  syncSingleTaskInBrowser
+} from './services/googleCalendarBrowserSync';
 import { AllTasksView } from './views/AllTasksView';
 import { ArchiveView } from './views/ArchiveView';
 import { CalendarView } from './views/CalendarView';
@@ -33,7 +37,7 @@ import { WidgetsView } from './views/WidgetsView';
  * Goal: Keep all user data strictly scoped to the signed-in Google account with real-time updates.
  */
 function AuthenticatedWorkspace() {
-  const { user, logout } = useAuth();
+  const { user, googleAccessToken, logout } = useAuth();
   const { preference: themePreference, setPreference: setThemePreference } = useTheme();
 
   const [activeTab, setActiveTab] = useState<ActiveNavTab>('all');
@@ -75,24 +79,47 @@ function AuthenticatedWorkspace() {
     return <AuthScreen />;
   }
 
+  async function handleSaveAndMirrorTask(taskPayload: Task) {
+    if (!user) return;
+    const saved = await saveTask(user.uid, taskPayload);
+    if (googleAccessToken) {
+      void syncSingleTaskInBrowser(user.uid, saved, googleAccessToken).catch(() => undefined);
+    }
+  }
+
+  async function handleDeleteAndMirrorTask(task: Task) {
+    if (!user) return;
+    await removeTask(user.uid, task.id);
+    if (googleAccessToken && task.calendarEventId) {
+      void deleteCalendarEventInBrowser(
+        googleAccessToken,
+        task.calendarId ?? 'primary',
+        task.calendarEventId
+      ).catch(() => undefined);
+    }
+  }
+
   async function handleComplete(task: Task) {
     if (!user) return;
     if (task.isCompleted && !task.isRecurring) {
-      await saveTask(user.uid, {
+      await handleSaveAndMirrorTask({
         ...task,
         isCompleted: false,
-        completionPercentage: task.completionMode === 'percentage' ? 0 : 0,
+        completionPercentage: 0,
         status: 'todo',
         completedAt: null
       });
       return;
     }
-    await completeTaskWithHistory(user.uid, task);
+    const updated = await completeTaskWithHistory(user.uid, task);
+    if (googleAccessToken) {
+      void syncSingleTaskInBrowser(user.uid, updated, googleAccessToken).catch(() => undefined);
+    }
   }
 
   async function handleProgressChange(task: Task, percentage: number) {
     if (!user) return;
-    await saveTask(user.uid, {
+    await handleSaveAndMirrorTask({
       ...task,
       autoCompletionFromSubtasks: false,
       completionPercentage: percentage
@@ -102,7 +129,7 @@ function AuthenticatedWorkspace() {
   async function handleArchiveToggle(task: Task) {
     if (!user) return;
     const isRestoring = task.status === 'archived' || task.isCompleted;
-    await saveTask(user.uid, {
+    await handleSaveAndMirrorTask({
       ...task,
       status: isRestoring ? 'todo' : 'archived',
       isCompleted: isRestoring ? false : task.isCompleted,
@@ -144,7 +171,7 @@ function AuthenticatedWorkspace() {
               setIsTaskModalOpen(true);
             }}
             onArchiveToggle={(t) => void handleArchiveToggle(t)}
-            onDelete={(t) => void removeTask(user.uid, t.id)}
+            onDelete={(t) => void handleDeleteAndMirrorTask(t)}
           />
         )}
 
@@ -159,7 +186,7 @@ function AuthenticatedWorkspace() {
               setIsTaskModalOpen(true);
             }}
             onArchiveToggle={(t) => void handleArchiveToggle(t)}
-            onDelete={(t) => void removeTask(user.uid, t.id)}
+            onDelete={(t) => void handleDeleteAndMirrorTask(t)}
           />
         )}
 
@@ -195,7 +222,7 @@ function AuthenticatedWorkspace() {
               setIsTaskModalOpen(true);
             }}
             onArchiveTask={(t) => void handleArchiveToggle(t)}
-            onDeleteTask={(t) => void removeTask(user.uid, t.id)}
+            onDeleteTask={(t) => void handleDeleteAndMirrorTask(t)}
           />
         )}
 
@@ -211,13 +238,14 @@ function AuthenticatedWorkspace() {
               setIsTaskModalOpen(true);
             }}
             onRestore={(t) => void handleArchiveToggle(t)}
-            onDelete={(t) => void removeTask(user.uid, t.id)}
+            onDelete={(t) => void handleDeleteAndMirrorTask(t)}
           />
         )}
 
         {activeTab === 'settings' && (
           <SettingsView
             uid={user.uid}
+            tasks={tasks}
             themePreference={themePreference}
             onThemeChange={setThemePreference}
           />
@@ -229,9 +257,7 @@ function AuthenticatedWorkspace() {
           initialTask={editingTask}
           categories={categories}
           onClose={() => setIsTaskModalOpen(false)}
-          onSave={async (taskPayload) => {
-            await saveTask(user.uid, taskPayload);
-          }}
+          onSave={handleSaveAndMirrorTask}
         />
       )}
 

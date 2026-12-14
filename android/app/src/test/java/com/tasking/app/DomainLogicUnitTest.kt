@@ -1,5 +1,6 @@
 package com.tasking.app
 
+import com.tasking.app.data.repository.FirestoreMapper
 import com.tasking.app.domain.logic.applyTaskCompletion
 import com.tasking.app.domain.logic.computeSubtaskCompletionPercentage
 import com.tasking.app.domain.logic.groupWidgetTasks
@@ -121,5 +122,32 @@ class DomainLogicUnitTest {
         val groups = groupWidgetTasks(resolved, categories, config, nowMs = 1797249600000L)
         assertEquals(listOf("Travail", "Maison"), groups.map { it.groupLabel })
         assertTrue(groups.all { it.tasks.size == 1 })
+    }
+
+    @Test
+    fun `firestore mapper round-trips task cleanly matching firestore rules schema`() {
+        val original = Task(
+            id = "task-sync-1",
+            title = "Synchroniser Web et Android",
+            description = "Test FirestoreMapper",
+            type = TaskType.deadline,
+            categoryId = "cat-work",
+            priority = TaskPriority.high,
+            status = TaskStatus.in_progress,
+            subtasks = listOf(Subtask("s1", "Google Sign-In", true, 0)),
+            deadlineAt = "2026-12-20T18:00:00Z",
+            completionMode = CompletionMode.percentage,
+            completionPercentage = 50,
+            createdAt = "2026-12-14T20:00:00Z",
+            updatedAt = "2026-12-14T21:00:00Z"
+        )
+        val firestoreMap = FirestoreMapper.taskToMap(original)
+        val restored = FirestoreMapper.taskFromMap(original.id, firestoreMap)
+
+        assertEquals(original.title, restored?.title)
+        assertEquals(original.categoryId, restored?.categoryId)
+        assertEquals(original.completionPercentage, restored?.completionPercentage)
+        assertEquals(1, restored?.subtasks?.size)
+        assertEquals("Google Sign-In", restored?.subtasks?.first()?.title)
     }
 }

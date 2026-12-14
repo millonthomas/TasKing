@@ -3,12 +3,43 @@ import type {
   ApiKeyScope,
   CalendarConnectionStatus,
   CalendarSyncSummary,
-  CreatedApiKeyResult
+  CreatedApiKeyResult,
+  Task
 } from '@tasking/shared';
 import { firebaseServices } from '../config/firebase';
+import { runBidirectionalBrowserCalendarSync } from './googleCalendarBrowserSync';
 import { readLocalCollection, writeLocalCollection } from './localStoreAdapter';
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api/v1';
+
+let cachedCloudFunctionsStatus: boolean | null = null;
+
+/**
+ * Input: None.
+ * Output: True when Cloud Functions Gen 2 REST API (`/api/v1/health`) is live, false when running on Spark plan.
+ * Goal: Seamlessly route between Cloud Functions backend and direct client-side Google Calendar API without 404 errors.
+ */
+export async function isCloudFunctionsApiAvailable(): Promise<boolean> {
+  if (!firebaseServices.isConfigured) {
+    return false;
+  }
+  if (cachedCloudFunctionsStatus !== null) {
+    return cachedCloudFunctionsStatus;
+  }
+  try {
+    const response = await fetch(`${API_BASE_URL}/health`, { method: 'GET' });
+    if (!response.ok) {
+      cachedCloudFunctionsStatus = false;
+      return false;
+    }
+    const contentType = response.headers.get('content-type') ?? '';
+    cachedCloudFunctionsStatus = contentType.includes('application/json');
+    return cachedCloudFunctionsStatus;
+  } catch {
+    cachedCloudFunctionsStatus = false;
+    return false;
+  }
+}
 
 /**
  * Input: None.
@@ -48,10 +79,10 @@ async function authorizedFetch<T>(path: string, options: RequestInit = {}): Prom
 /**
  * Input: uid - Active user ID.
  * Output: Array of non-sensitive ApiKeyMetadata.
- * Goal: Fetch the user's personal API keys (via REST API in cloud mode, or local simulation in offline demo mode).
+ * Goal: Fetch personal API keys from Cloud Functions when deployed, or local store in dev mode.
  */
 export async function fetchPersonalApiKeys(uid: string): Promise<ApiKeyMetadata[]> {
-  if (firebaseServices.isConfigured) {
+  if (await isCloudFunctionsApiAvailable()) {
     const data = await authorizedFetch<{ apiKeys: ApiKeyMetadata[] }>('/api-keys');
     return data.apiKeys;
   }
@@ -61,7 +92,7 @@ export async function fetchPersonalApiKeys(uid: string): Promise<ApiKeyMetadata[
 /**
  * Input: uid - Active user ID, name - Key label, scopes - Granted scopes, expiresInDays - Optional validity.
  * Output: CreatedApiKeyResult containing one-time plaintext key and metadata.
- * Goal: Mint a new scoped personal API key for AI assistants and external automations.
+ * Goal: Mint a scoped personal API key via Cloud Functions (or local dev simulation when offline).
  */
 export async function mintPersonalApiKey(
   uid: string,
@@ -69,7 +100,7 @@ export async function mintPersonalApiKey(
   scopes: ApiKeyScope[],
   expiresInDays: number | null
 ): Promise<CreatedApiKeyResult> {
-  if (firebaseServices.isConfigured) {
+  if (await isCloudFunctionsApiAvailable()) {
     const data = await authorizedFetch<{ apiKey: ApiKeyMetadata; plaintextKey: string }>(
       '/api-keys',
       {
@@ -108,7 +139,7 @@ export async function mintPersonalApiKey(
  * Goal: Immediately revoke an active personal API key.
  */
 export async function revokeApiKeyById(uid: string, keyId: string): Promise<void> {
-  if (firebaseServices.isConfigured) {
+  if (await isCloudFunctionsApiAvailable()) {
     await authorizedFetch<void>(`/api-keys/${keyId}`, { method: 'DELETE' });
     return;
   }
@@ -120,19 +151,21 @@ export async function revokeApiKeyById(uid: string, keyId: string): Promise<void
 }
 
 /**
- * Input: None.
+ * Input: hasGoogleAccessToken - Whether a live Google Calendar OAuth token is active in session.
  * Output: Current Google Calendar connection status.
- * Goal: Query whether Google Calendar sync is active and which calendar is targeted.
+ * Goal: Display accurate Calendar sync mode (Cloud Functions server sync vs direct OAuth browser sync).
  */
-export async function fetchCalendarStatus(): Promise<CalendarConnectionStatus> {
-  if (firebaseServices.isConfigured) {
+export async function fetchCalendarStatus(
+  hasGoogleAccessToken: boolean = false
+): Promise<CalendarConnectionStatus> {
+  if (await isCloudFunctionsApiAvailable()) {
     const data = await authorizedFetch<{ calendar: CalendarConnectionStatus }>('/calendar/status');
     return data.calendar;
   }
   return {
-    connected: false,
+    connected: hasGoogleAccessToken,
     calendarId: null,
-    calendarSummary: 'TasKing (mode local)',
+    calendarSummary: 'TasKing (synchronisation Google OAuth directe)',
     useDedicatedCalendar: true,
     bidirectionalSyncEnabled: true,
     lastSyncedAt: null
@@ -140,22 +173,49 @@ export async function fetchCalendarStatus(): Promise<CalendarConnectionStatus> {
 }
 
 /**
- * Input: None.
- * Output: CalendarSyncSummary of pushed and pulled items.
- * Goal: Trigger an immediate bidirectional synchronization with Google Calendar.
+ * Input: uid, tasks, requestGoogleCalendarAccessToken, options.
+ * Output: CalendarSyncSummary of pushed, pulled, and deleted events.
+ * Goal: Run bidirectional Google Calendar sync cleanly via Cloud Functions if deployed, or directly via Google Calendar API v3 on Spark plan.
  */
-export async function triggerCalendarSync(): Promise<CalendarSyncSummary> {
-  if (firebaseServices.isConfigured) {
+export async function triggerCalendarSync(
+  uid: string,
+  tasks: readonly Task[],
+  requestGoogleCalendarAccessToken: () => Promise<string | null>,
+  useDedicatedCalendar: boolean = true,
+  bidirectionalSyncEnabled: boolean = true
+): Promise<{ summary: CalendarSyncSummary; calendarSummary: string }> {
+  if (await isCloudFunctionsApiAvailable()) {
     const data = await authorizedFetch<{ summary: CalendarSyncSummary }>('/calendar/sync', {
       method: 'POST'
     });
-    return data.summary;
+    return { summary: data.summary, calendarSummary: 'TasKing' };
   }
-  return {
-    pushedToCalendar: 0,
-    pulledFromCalendar: 0,
-    deletedFromCalendar: 0,
-    errors: 0,
-    syncedAt: new Date().toISOString()
-  };
+
+  if (!firebaseServices.isConfigured) {
+    return {
+      summary: {
+        pushedToCalendar: 0,
+        pulledFromCalendar: 0,
+        deletedFromCalendar: 0,
+        errors: 0,
+        syncedAt: new Date().toISOString()
+      },
+      calendarSummary: 'TasKing (mode démo local)'
+    };
+  }
+
+  const accessToken = await requestGoogleCalendarAccessToken();
+  if (!accessToken) {
+    throw new Error(
+      "Autorisation Google Calendar requise. Veuillez accepter l'accès à Google Calendar dans la fenêtre Google."
+    );
+  }
+
+  const result = await runBidirectionalBrowserCalendarSync(uid, tasks, accessToken, {
+    useDedicatedCalendar,
+    dedicatedCalendarName: 'TasKing',
+    bidirectionalSyncEnabled
+  });
+
+  return { summary: result.summary, calendarSummary: result.calendarSummary };
 }

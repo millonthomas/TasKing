@@ -3,8 +3,12 @@ package com.tasking.app.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.PersistentCacheSettings
 import com.tasking.app.domain.logic.applyTaskCompletion
 import com.tasking.app.domain.logic.normalizeTaskCompletion
 import com.tasking.app.domain.logic.sortTasksSmart
@@ -14,9 +18,13 @@ import com.tasking.app.domain.model.TaskHistoryEntry
 import com.tasking.app.domain.model.WidgetConfig
 import com.tasking.app.domain.model.WidgetGroupBy
 import com.tasking.app.ui.theme.ThemeMode
+import com.tasking.app.widget.TasKingGlanceWidget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -28,24 +36,24 @@ data class AccountSession(
     val uid: String,
     val email: String,
     val displayName: String,
-    val isFirebaseBacked: Boolean = false
+    val isFirebaseBacked: Boolean = true
 )
 
 /**
- * Account-isolated reactive store backed by Firestore (offline-first when configured)
- * and a fast local JSON mirror used for instant UI & Android Glance Widget rendering.
+ * Account-isolated reactive store backed by real Firebase Authentication + Cloud Firestore (offline-first)
+ * with a fast JSON cache mirror for immediate Glance home-screen widget rendering.
  */
 class TasKingStore(private val context: Context) {
 
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("tasking_secure_store_v1", Context.MODE_PRIVATE)
+        context.getSharedPreferences("tasking_secure_store_v2", Context.MODE_PRIVATE)
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    private val _session = MutableStateFlow<AccountSession?>(loadActiveSession())
+    private val _session = MutableStateFlow<AccountSession?>(null)
     val session: StateFlow<AccountSession?> = _session.asStateFlow()
 
     private val _tasks = MutableStateFlow<List<Task>>(emptyList())
@@ -63,58 +71,63 @@ class TasKingStore(private val context: Context) {
     private val _themeMode = MutableStateFlow(loadThemeMode())
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
+
     private val firestoreListeners = mutableListOf<ListenerRegistration>()
+    private var authStateListener: FirebaseAuth.AuthStateListener? = null
 
     init {
-        _session.value?.let { loadUserNamespace(it) }
+        configureOfflineFirestore()
+        attachFirebaseAuthListener()
     }
 
     /**
      * Input: None.
-     * Output: True when Firebase was initialized via google-services.json.
-     * Goal: Allow seamless cloud Firestore sync when Firebase project is attached, while remaining 100% usable offline.
+     * Output: True when Firebase is initialized via google-services.json.
+     * Goal: Verify Firebase availability before accessing FirebaseAuth or Firestore.
      */
     fun isFirebaseAvailable(): Boolean = FirebaseApp.getApps(context).isNotEmpty()
 
     /**
-     * Input: email - User Google email, displayName - User display name, uidOverride - Optional Firebase UID.
-     * Output: Activated AccountSession.
-     * Goal: Sign in an account and strictly isolate all tasks, categories, widgets, and history under its UID.
+     * Input: firebaseUser - Authenticated Google user from Firebase Auth.
+     * Output: Activated AccountSession bound to the real Firebase UID.
+     * Goal: Synchronize the store immediately after native Google Sign-In completes.
      */
-    fun signIn(email: String, displayName: String, uidOverride: String? = null): AccountSession {
-        val cleanEmail = email.trim().lowercase()
-        val uid = uidOverride ?: "acct_${cleanEmail.replace(Regex("[^a-z0-9]"), "_")}"
-        val nextSession = AccountSession(
-            uid = uid,
-            email = cleanEmail,
-            displayName = displayName.trim().ifEmpty { cleanEmail.substringBefore("@") },
-            isFirebaseBacked = isFirebaseAvailable()
+    fun onFirebaseUserSignedIn(firebaseUser: FirebaseUser): AccountSession {
+        val account = AccountSession(
+            uid = firebaseUser.uid,
+            email = firebaseUser.email.orEmpty(),
+            displayName = firebaseUser.displayName ?: firebaseUser.email?.substringBefore("@") ?: "Utilisateur Google",
+            isFirebaseBacked = true
         )
-        prefs.edit().putString("active_session", json.encodeToString(nextSession)).apply()
-        _session.value = nextSession
-        loadUserNamespace(nextSession)
-        return nextSession
+        prefs.edit().putString("active_uid", account.uid).apply()
+        _session.value = account
+        _syncError.value = null
+        loadUserNamespace(account)
+        return account
     }
 
     /**
      * Input: None.
      * Output: Unit.
-     * Goal: Sign out current account, detach Firestore listeners, and clear active in-memory state cleanly.
+     * Goal: Detach Firestore listeners and clear in-memory data when the user signs out.
      */
-    fun signOut() {
+    fun clearSession() {
         detachFirestoreListeners()
-        prefs.edit().remove("active_session").apply()
+        prefs.edit().remove("active_uid").apply()
         _session.value = null
         _tasks.value = emptyList()
         _categories.value = emptyList()
         _widgets.value = emptyList()
         _history.value = emptyList()
+        _syncError.value = null
     }
 
     /**
      * Input: mode - Selected ThemeMode.
      * Output: Unit.
-     * Goal: Persist and apply Light/Dark/System theme preference.
+     * Goal: Persist Light/Dark/System theme preference.
      */
     fun setThemeMode(mode: ThemeMode) {
         prefs.edit().putString("theme_mode", mode.name).apply()
@@ -122,28 +135,36 @@ class TasKingStore(private val context: Context) {
     }
 
     /**
-     * Input: task - New or edited task.
-     * Output: Normalized saved Task.
-     * Goal: Save task into the active user's namespace and mirror to Firestore if available.
+     * Input: task - New or updated Task.
+     * Output: Normalized Task written to local cache and real Firestore `/users/{uid}/tasks/{id}`.
+     * Goal: Synchronize every task creation/edit seamlessly between Android and Web.
      */
     fun saveTask(task: Task): Task {
-        val activeSession = _session.value ?: return task
+        val active = _session.value ?: return task
         val normalized = normalizeTaskCompletion(task, Instant.now().toString())
-        val updated = (_tasks.value.filterNot { it.id == normalized.id } + normalized)
-        val sorted = sortTasksSmart(updated)
+        val sorted = sortTasksSmart(_tasks.value.filterNot { it.id == normalized.id } + normalized)
         _tasks.value = sorted
-        writeScopedList(activeSession.uid, "tasks", sorted)
-        syncTaskToFirestore(activeSession, normalized)
+        writeScopedList(active.uid, "tasks", sorted)
+
+        if (active.isFirebaseBacked) {
+            FirebaseFirestore.getInstance()
+                .collection("users").document(active.uid)
+                .collection("tasks").document(normalized.id)
+                .set(FirestoreMapper.taskToMap(normalized))
+                .addOnFailureListener { err ->
+                    _syncError.value = "Erreur Firestore (tâche) : ${err.localizedMessage}"
+                }
+        }
         return normalized
     }
 
     /**
-     * Input: taskId - Task identifier to complete (supports recurring streaks).
-     * Output: Updated Task or null if not found.
-     * Goal: Complete a task from UI, notification action, or Glance home-screen widget.
+     * Input: taskId - Task identifier to complete.
+     * Output: Completed/cycled Task or null.
+     * Goal: Complete a task atomically in Firestore (with history log & streak bump) and refresh widgets.
      */
     fun completeTaskById(taskId: String): Task? {
-        val activeSession = _session.value ?: return null
+        val active = _session.value ?: return null
         val existing = _tasks.value.firstOrNull { it.id == taskId } ?: return null
         val nowIso = Instant.now().toString()
         val outcome = applyTaskCompletion(existing, nowIso, UUID.randomUUID().toString())
@@ -152,101 +173,147 @@ class TasKingStore(private val context: Context) {
         val nextHistory = listOf(outcome.historyEntry) + _history.value
         _tasks.value = nextTasks
         _history.value = nextHistory
-        writeScopedList(activeSession.uid, "tasks", nextTasks)
-        writeScopedList(activeSession.uid, "history", nextHistory)
-        syncTaskToFirestore(activeSession, outcome.updatedTask)
+        writeScopedList(active.uid, "tasks", nextTasks)
+        writeScopedList(active.uid, "history", nextHistory)
+
+        if (active.isFirebaseBacked) {
+            val db = FirebaseFirestore.getInstance()
+            val batch = db.batch()
+            val taskRef = db.collection("users").document(active.uid).collection("tasks").document(taskId)
+            val histRef = db.collection("users").document(active.uid).collection("taskHistory").document(outcome.historyEntry.id)
+            batch.set(taskRef, FirestoreMapper.taskToMap(outcome.updatedTask))
+            batch.set(histRef, FirestoreMapper.historyToMap(outcome.historyEntry))
+            batch.commit().addOnFailureListener { err ->
+                _syncError.value = "Erreur Firestore (complétion) : ${err.localizedMessage}"
+            }
+        }
         return outcome.updatedTask
     }
 
     /**
      * Input: taskId - Task identifier to delete.
      * Output: Unit.
-     * Goal: Permanently remove a task from active account storage and Firestore.
+     * Goal: Permanently delete a task from Firestore and local mirror.
      */
     fun deleteTask(taskId: String) {
-        val activeSession = _session.value ?: return
+        val active = _session.value ?: return
         val remaining = _tasks.value.filterNot { it.id == taskId }
         _tasks.value = remaining
-        writeScopedList(activeSession.uid, "tasks", remaining)
-        if (activeSession.isFirebaseBacked) {
-            runCatching {
-                FirebaseFirestore.getInstance()
-                    .collection("users").document(activeSession.uid)
-                    .collection("tasks").document(taskId)
-                    .delete()
-            }
+        writeScopedList(active.uid, "tasks", remaining)
+
+        if (active.isFirebaseBacked) {
+            FirebaseFirestore.getInstance()
+                .collection("users").document(active.uid)
+                .collection("tasks").document(taskId)
+                .delete()
+                .addOnFailureListener { err ->
+                    _syncError.value = "Erreur Firestore (suppression) : ${err.localizedMessage}"
+                }
         }
     }
 
     /**
      * Input: category - Category to create or update.
-     * Output: Saved Category.
-     * Goal: Persist a user category sorted by display order.
+     * Output: Saved Category synced to Firestore `/users/{uid}/categories/{id}`.
+     * Goal: Keep categories synchronized between Android and Web.
      */
     fun saveCategory(category: Category): Category {
-        val activeSession = _session.value ?: return category
+        val active = _session.value ?: return category
         val updated = (_categories.value.filterNot { it.id == category.id } + category).sortedBy { it.order }
         _categories.value = updated
-        writeScopedList(activeSession.uid, "categories", updated)
-        if (activeSession.isFirebaseBacked) {
-            runCatching {
-                FirebaseFirestore.getInstance()
-                    .collection("users").document(activeSession.uid)
-                    .collection("categories").document(category.id)
-                    .set(category)
-            }
+        writeScopedList(active.uid, "categories", updated)
+
+        if (active.isFirebaseBacked) {
+            FirebaseFirestore.getInstance()
+                .collection("users").document(active.uid)
+                .collection("categories").document(category.id)
+                .set(FirestoreMapper.categoryToMap(category))
+                .addOnFailureListener { err ->
+                    _syncError.value = "Erreur Firestore (catégorie) : ${err.localizedMessage}"
+                }
         }
         return category
     }
 
     /**
-     * Input: categoryId - Target category ID.
+     * Input: categoryId - Category ID to delete.
      * Output: Unit.
-     * Goal: Delete category and cleanly detach any tasks referencing it.
+     * Goal: Delete category and detach affected tasks atomically in Firestore.
      */
     fun deleteCategory(categoryId: String) {
-        val activeSession = _session.value ?: return
+        val active = _session.value ?: return
         val remaining = _categories.value.filterNot { it.id == categoryId }
         _categories.value = remaining
-        writeScopedList(activeSession.uid, "categories", remaining)
+        writeScopedList(active.uid, "categories", remaining)
 
         val nowIso = Instant.now().toString()
+        val affected = _tasks.value.filter { it.categoryId == categoryId }
         val detachedTasks = _tasks.value.map {
             if (it.categoryId == categoryId) it.copy(categoryId = null, updatedAt = nowIso) else it
         }
         _tasks.value = detachedTasks
-        writeScopedList(activeSession.uid, "tasks", detachedTasks)
+        writeScopedList(active.uid, "tasks", detachedTasks)
+
+        if (active.isFirebaseBacked) {
+            val db = FirebaseFirestore.getInstance()
+            val batch = db.batch()
+            for (task in affected) {
+                val updatedTask = task.copy(categoryId = null, updatedAt = nowIso)
+                batch.set(
+                    db.collection("users").document(active.uid).collection("tasks").document(task.id),
+                    FirestoreMapper.taskToMap(updatedTask)
+                )
+            }
+            batch.delete(
+                db.collection("users").document(active.uid).collection("categories").document(categoryId)
+            )
+            batch.commit()
+        }
     }
 
     /**
      * Input: config - WidgetConfig to persist.
-     * Output: Saved WidgetConfig.
-     * Goal: Save a multi-widget configuration (used by both Android Home Screen Glance widgets and in-app preview).
+     * Output: Saved WidgetConfig synced to Firestore `/users/{uid}/widgetConfigs/{id}`.
+     * Goal: Sync widget configurations between Android Glance widgets and Web dashboard.
      */
     fun saveWidgetConfig(config: WidgetConfig): WidgetConfig {
-        val activeSession = _session.value ?: return config
+        val active = _session.value ?: return config
         val updated = _widgets.value.filterNot { it.id == config.id } + config
         _widgets.value = updated
-        writeScopedList(activeSession.uid, "widgets", updated)
+        writeScopedList(active.uid, "widgets", updated)
+
+        if (active.isFirebaseBacked) {
+            FirebaseFirestore.getInstance()
+                .collection("users").document(active.uid)
+                .collection("widgetConfigs").document(config.id)
+                .set(FirestoreMapper.widgetToMap(config))
+        }
         return config
     }
 
     /**
      * Input: widgetId - WidgetConfig identifier.
      * Output: Unit.
-     * Goal: Delete a saved widget configuration.
+     * Goal: Delete widget config from Firestore and local mirror.
      */
     fun deleteWidgetConfig(widgetId: String) {
-        val activeSession = _session.value ?: return
+        val active = _session.value ?: return
         val remaining = _widgets.value.filterNot { it.id == widgetId }
         _widgets.value = remaining
-        writeScopedList(activeSession.uid, "widgets", remaining)
+        writeScopedList(active.uid, "widgets", remaining)
+
+        if (active.isFirebaseBacked) {
+            FirebaseFirestore.getInstance()
+                .collection("users").document(active.uid)
+                .collection("widgetConfigs").document(widgetId)
+                .delete()
+        }
     }
 
     /**
-     * Input: appWidgetId - Android AppWidgetManager widget instance ID.
-     * Output: Matching WidgetConfig for this home-screen widget, or a sensible default config.
-     * Goal: Support multiple independent Glance widgets on the Pixel 9a home screen.
+     * Input: appWidgetId - Android AppWidgetManager instance ID.
+     * Output: Matching WidgetConfig or default config for this home-screen widget.
+     * Goal: Support multiple independent Glance home-screen widgets per account.
      */
     fun getWidgetConfigForAppWidgetId(appWidgetId: Int): WidgetConfig {
         val matched = _widgets.value.firstOrNull { it.androidAppWidgetId == appWidgetId }
@@ -262,6 +329,35 @@ class TasKingStore(private val context: Context) {
         )
     }
 
+    private fun configureOfflineFirestore() {
+        if (!isFirebaseAvailable()) return
+        runCatching {
+            val db = FirebaseFirestore.getInstance()
+            val settings = FirebaseFirestoreSettings.Builder()
+                .setLocalCacheSettings(PersistentCacheSettings.newBuilder().build())
+                .build()
+            db.firestoreSettings = settings
+        }
+    }
+
+    private fun attachFirebaseAuthListener() {
+        if (!isFirebaseAvailable()) return
+        val auth = FirebaseAuth.getInstance()
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            val currentUser = firebaseAuth.currentUser
+            if (currentUser != null) {
+                if (_session.value?.uid != currentUser.uid) {
+                    onFirebaseUserSignedIn(currentUser)
+                }
+            } else if (_session.value != null) {
+                clearSession()
+            }
+        }
+        authStateListener = listener
+        auth.addAuthStateListener(listener)
+        auth.currentUser?.let { onFirebaseUserSignedIn(it) }
+    }
+
     private fun loadUserNamespace(account: AccountSession) {
         detachFirestoreListeners()
         _tasks.value = sortTasksSmart(readScopedList(account.uid, "tasks"))
@@ -270,39 +366,66 @@ class TasKingStore(private val context: Context) {
         _history.value = readScopedList(account.uid, "history")
 
         if (account.isFirebaseBacked) {
-            attachFirestoreSync(account.uid)
+            attachFirestoreRealtimeSync(account.uid)
         }
     }
 
-    private fun attachFirestoreSync(uid: String) {
-        runCatching {
-            val db = FirebaseFirestore.getInstance()
-            val taskReg = db.collection("users").document(uid).collection("tasks")
-                .addSnapshotListener { snap, _ ->
-                    if (snap != null) {
-                        val remoteTasks = snap.documents.mapNotNull { doc ->
-                            runCatching {
-                                json.decodeFromString<Task>(json.encodeToString(doc.data?.mapValues { it.value?.toString() } ?: emptyMap()))
-                            }.getOrNull()
-                        }
-                        if (remoteTasks.isNotEmpty()) {
-                            val sorted = sortTasksSmart(remoteTasks)
-                            _tasks.value = sorted
-                            writeScopedList(uid, "tasks", sorted)
-                        }
-                    }
+    private fun attachFirestoreRealtimeSync(uid: String) {
+        val db = FirebaseFirestore.getInstance()
+        val userDoc = db.collection("users").document(uid)
+
+        val taskReg = userDoc.collection("tasks").addSnapshotListener { snap, err ->
+            if (err != null) {
+                _syncError.value = "Sync tâches : ${err.localizedMessage}"
+                return@addSnapshotListener
+            }
+            if (snap != null) {
+                val remoteTasks = snap.documents.mapNotNull { doc ->
+                    doc.data?.let { FirestoreMapper.taskFromMap(doc.id, it) }
                 }
-            firestoreListeners.add(taskReg)
+                val sorted = sortTasksSmart(remoteTasks)
+                _tasks.value = sorted
+                writeScopedList(uid, "tasks", sorted)
+                _syncError.value = null
+                refreshWidgetsAsync()
+            }
         }
+
+        val catReg = userDoc.collection("categories").addSnapshotListener { snap, err ->
+            if (err != null || snap == null) return@addSnapshotListener
+            val remoteCategories = snap.documents
+                .mapNotNull { doc -> doc.data?.let { FirestoreMapper.categoryFromMap(doc.id, it) } }
+                .sortedBy { it.order }
+            _categories.value = remoteCategories
+            writeScopedList(uid, "categories", remoteCategories)
+            refreshWidgetsAsync()
+        }
+
+        val widgetReg = userDoc.collection("widgetConfigs").addSnapshotListener { snap, err ->
+            if (err != null || snap == null) return@addSnapshotListener
+            val remoteWidgets = snap.documents.mapNotNull { doc ->
+                doc.data?.let { FirestoreMapper.widgetFromMap(doc.id, it) }
+            }
+            _widgets.value = remoteWidgets
+            writeScopedList(uid, "widgets", remoteWidgets)
+            refreshWidgetsAsync()
+        }
+
+        val histReg = userDoc.collection("taskHistory").addSnapshotListener { snap, err ->
+            if (err != null || snap == null) return@addSnapshotListener
+            val remoteHistory = snap.documents
+                .mapNotNull { doc -> doc.data?.let { FirestoreMapper.historyFromMap(doc.id, it) } }
+                .sortedByDescending { it.completedAt }
+            _history.value = remoteHistory
+            writeScopedList(uid, "history", remoteHistory)
+        }
+
+        firestoreListeners.addAll(listOf(taskReg, catReg, widgetReg, histReg))
     }
 
-    private fun syncTaskToFirestore(account: AccountSession, task: Task) {
-        if (!account.isFirebaseBacked) return
-        runCatching {
-            FirebaseFirestore.getInstance()
-                .collection("users").document(account.uid)
-                .collection("tasks").document(task.id)
-                .set(task)
+    private fun refreshWidgetsAsync() {
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { TasKingGlanceWidget.refreshAll(context) }
         }
     }
 
@@ -311,22 +434,17 @@ class TasKingStore(private val context: Context) {
         firestoreListeners.clear()
     }
 
-    private fun loadActiveSession(): AccountSession? {
-        val raw = prefs.getString("active_session", null) ?: return null
-        return runCatching { json.decodeFromString<AccountSession>(raw) }.getOrNull()
-    }
-
     private fun loadThemeMode(): ThemeMode {
         val raw = prefs.getString("theme_mode", ThemeMode.system.name)
         return runCatching { ThemeMode.valueOf(raw ?: ThemeMode.system.name) }.getOrDefault(ThemeMode.system)
     }
 
     private inline fun <reified T> readScopedList(uid: String, key: String): List<T> {
-        val raw = prefs.getString("${uid}:$key", null) ?: return emptyList()
+        val raw = prefs.getString("$uid:$key", null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<T>>(raw) }.getOrDefault(emptyList())
     }
 
     private inline fun <reified T> writeScopedList(uid: String, key: String, items: List<T>) {
-        prefs.edit().putString("${uid}:$key", json.encodeToString(items)).apply()
+        prefs.edit().putString("$uid:$key", json.encodeToString(items)).apply()
     }
 }

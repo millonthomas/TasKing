@@ -80,12 +80,14 @@ private enum class MobileTab(val label: String) {
 @Composable
 fun MainShellScreen(
     app: TasKingApplication,
-    session: AccountSession
+    session: AccountSession,
+    onSignOut: () -> Unit
 ) {
     val tasks by app.store.tasks.collectAsState()
     val categories by app.store.categories.collectAsState()
     val widgets by app.store.widgets.collectAsState()
     val themeMode by app.store.themeMode.collectAsState()
+    val syncError by app.store.syncError.collectAsState()
     val scope = rememberCoroutineScope()
 
     var activeTab by remember { mutableStateOf(MobileTab.TASKS) }
@@ -459,17 +461,18 @@ fun MainShellScreen(
                         ) {
                             Text("Compte & Synchronisation", fontWeight = FontWeight.Bold)
                             Text("Compte actif : ${session.displayName} (${session.email})", style = MaterialTheme.typography.bodySmall)
+                            Text("UID Firebase : ${session.uid}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                text = if (app.store.isFirebaseAvailable()) "Firebase Cloud Firestore : Connecté" else "Mode hors-ligne local (en attente de google-services.json Firebase)",
+                                text = if (syncError != null) syncError!! else "Firebase Cloud Firestore : Synchronisé en temps réel",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (syncError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                             )
                         }
                     }
 
                     OutlinedButton(
                         onClick = {
-                            app.store.signOut()
+                            onSignOut()
                             triggerWidgetRefresh()
                         },
                         modifier = Modifier.fillMaxWidth()

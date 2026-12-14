@@ -30,7 +30,7 @@ function initializeFirebaseServices(): FirebaseRuntimeServices {
   const apiKey = import.meta.env.VITE_FIREBASE_API_KEY as string | undefined;
   const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined;
 
-  if (!apiKey || !projectId) {
+  if (import.meta.env.MODE === 'test' || !apiKey || !projectId) {
     return {
       isConfigured: false,
       app: null,
@@ -62,7 +62,7 @@ function initializeFirebaseServices(): FirebaseRuntimeServices {
   }
 
   const googleProvider = new GoogleAuthProvider();
-  googleProvider.addScope('https://www.googleapis.com/auth/calendar.events');
+  googleProvider.addScope('https://www.googleapis.com/auth/calendar');
   googleProvider.setCustomParameters({ prompt: 'select_account' });
 
   return {
