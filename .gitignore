@@ -31,6 +31,7 @@ pubsub-debug.log
 
 # Android / Gradle
 android/.gradle/
+android/.kotlin/
 android/local.properties
 android/app/build/
 android/build/
