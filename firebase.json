@@ -7,8 +7,7 @@
         "authorizedRedirectUris": [
           "https://atlantean-force-489810-a5.firebaseapp.com/__/auth/handler",
           "https://atlantean-force-489810-a5.web.app/__/auth/handler",
-          "http://localhost:5173",
-          "http://127.0.0.1:5173"
+          "http://localhost:5173"
         ]
       }
     }

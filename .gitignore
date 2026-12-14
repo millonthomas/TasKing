@@ -17,6 +17,7 @@ test-results/
 .env.*
 !.env.example
 *service-account*.json
+android/app/google-services.json
 *.pem
 *.key
 *.keystore

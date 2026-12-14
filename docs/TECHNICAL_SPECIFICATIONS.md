@@ -67,6 +67,9 @@ flowchart LR
 ## 3. Infrastructure Google Cloud & Firebase
 
 - **Projet GCP / Firebase** : `atlantean-force-489810-a5` (renommé **TasKing** — 3 anciens projets inutilisés `gen-lang-client-*` supprimés).
+- **URL Web de production (Firebase Hosting)** : `https://atlantean-force-489810-a5.web.app`
+- **Firebase Web App ID** : `1:854652092534:web:98b8831398ebf6fdac5f57`
+- **Firebase Android App ID** : `1:854652092534:android:2042300f91b3127eac5f57` (`com.tasking.app`, empreintes debug SHA-1 & SHA-256 enregistrées)
 - **Région principale** : `europe-west1` (Belgique) pour Cloud Firestore et Cloud Functions Gen 2 (latence minimale depuis la France + conformité RGPD).
 - **Services activés** :
   - Firebase Authentication (Google Sign-In)
@@ -211,3 +214,4 @@ Les deux applications partagent les mêmes jetons visuels pour garantir une cont
 | :--- | :--- | :--- | :--- |
 | `1.0.0` | 2026-12-14 | Agent | Création initiale des spécifications techniques complètes (Option 4 Native Web + Native Android + REST API IA + Cloud Functions Gen 2 + Google Calendar bidirectionnel). |
 | `1.1.0` | 2026-12-14 | Agent | Implémentation complète du monorepo (`shared/`, `functions/`, `web/`, `android/`, `firestore.rules`, `tests/firestore-rules/`), validation des tests unitaires, d'intégration REST API, de sécurité Firestore Emulator et E2E Playwright (Edge). |
+| `1.2.0` | 2026-12-14 | Agent | Provisionnement Firebase complet sur `atlantean-force-489810-a5` (Auth Google, Firestore `europe-west1`, règles & index, Hosting live `https://atlantean-force-489810-a5.web.app`, app Android + `google-services.json`), push GitHub multi-compte (`millonthomas`) et déploiement sur Pixel 9a. |
