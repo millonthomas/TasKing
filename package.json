@@ -1,0 +1,25 @@
+{
+  "name": "tasking-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TasKing - Native Web, Native Android, Secure REST API and Firebase task management ecosystem",
+  "workspaces": [
+    "shared",
+    "functions",
+    "web",
+    "tests/firestore-rules"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=shared run build",
+    "build:functions": "npm --workspace=functions run build",
+    "build:web": "npm --workspace=web run build",
+    "build": "npm run build:shared && npm run build:functions && npm run build:web",
+    "test:shared": "npm --workspace=shared run test",
+    "test:functions": "npm --workspace=functions run test",
+    "test:web": "npm --workspace=web run test",
+    "test:rules": "npm --workspace=tests/firestore-rules run test",
+    "test:e2e": "npm --workspace=web run test:e2e",
+    "test:all": "npm run test:shared && npm run test:functions && npm run test:web",
+    "typecheck": "npm --workspace=shared run typecheck && npm --workspace=functions run typecheck && npm --workspace=web run typecheck"
+  }
+}

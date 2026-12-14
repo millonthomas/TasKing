@@ -1,0 +1,318 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — TasKing
+// ===============================================================
+//
+// Collection: /users/{userId}
+//   - email: string (optional, <= 254 chars)
+//   - displayName: string (optional, <= 120 chars)
+//   - photoURL: string | null (optional, <= 512 chars)
+//   - themePreference: string ('light' | 'dark' | 'system')
+//   - calendarSettings: map { useDedicatedCalendar: bool, dedicatedCalendarName: string (1..60), bidirectionalSyncEnabled: bool }
+//   - createdAt: string (ISO-8601, immutable on update)
+//   - updatedAt: string (ISO-8601)
+//
+// Collection: /users/{userId}/categories/{categoryId}
+//   - id: string (optional, <= 128)
+//   - name: string (1..60)
+//   - color: string (#RRGGBB)
+//   - icon: string (0..40)
+//   - order: int (0..10000)
+//   - createdAt: string (immutable on update)
+//   - updatedAt: string
+//
+// Collection: /users/{userId}/tasks/{taskId}
+//   - id: string (optional, <= 128)
+//   - title: string (1..200)
+//   - description: string (0..5000)
+//   - type: 'deadline' | 'scheduled' | 'flexible'
+//   - categoryId: string (1..128) | null
+//   - priority: 'low' | 'medium' | 'high' | 'urgent'
+//   - status: 'todo' | 'in_progress' | 'completed' | 'archived'
+//   - subtasks: list (<= 100 items)
+//   - autoCompletionFromSubtasks: bool
+//   - deadlineAt: ISO string | null (required when type == 'deadline')
+//   - hasDeadlineTime: bool
+//   - estimatedDurationMinutes: int (1..525600) | null
+//   - startAt: ISO string | null (required when type == 'scheduled')
+//   - endAt: ISO string | null (required when type == 'scheduled')
+//   - isAllDay: bool
+//   - completionMode: 'percentage' | 'binary'
+//   - completionPercentage: int (0..100)
+//   - isCompleted: bool
+//   - isRecurring: bool
+//   - recurrenceRule: map | null
+//   - personalGoalDate: ISO string | null
+//   - streakCount: int (0..100000)
+//   - bestStreak: int (0..100000)
+//   - reminderConfig: map | null
+//   - calendarEventId: string (<= 256) | null
+//   - calendarId: string (<= 256) | null
+//   - calendarSyncStatus: 'synced' | 'pending' | 'error' | 'not_applicable'
+//   - calendarEtag: string (<= 256) | null
+//   - lastSyncSource: 'app' | 'calendar' | 'api' | null
+//   - createdAt: ISO string (immutable on update)
+//   - updatedAt: ISO string
+//   - completedAt: ISO string | null
+//   - lastCompletedAt: ISO string | null
+//
+// Collection: /users/{userId}/taskHistory/{historyId}
+//   - id, taskId, taskTitle, type, completedAt, streakAfter (immutable log)
+//
+// Collection: /users/{userId}/widgetConfigs/{widgetId}
+//   - id, name, selectedCategoryIds, selectedTaskIds, excludedTaskIds, includeCompleted, groupBy, androidAppWidgetId, createdAt, updatedAt
+//
+// Collection: /users/{userId}/apiKeys/{keyId}
+//   - Read-only metadata for owner; write denied (Cloud Functions Admin SDK only)
+//
+// Collection: /users/{userId}/private/{docId} & /apiKeysIndex/{keyHash}
+//   - Completely denied to all clients (Cloud Functions Admin SDK only)
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Input: None. Output: bool. Goal: Verify request is authenticated with Firebase Auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Input: userId string. Output: bool. Goal: Verify authenticated caller owns the target user namespace.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Input: value any, maxLen int. Output: bool. Goal: Validate nullable bounded string.
+    function isNullableString(value, maxLen) {
+      return value == null || (value is string && value.size() <= maxLen);
+    }
+
+    // Input: value any. Output: bool. Goal: Validate ISO-8601 date-time string format with length limit.
+    function isIsoString(value) {
+      return value is string &&
+        value.size() >= 10 &&
+        value.size() <= 40 &&
+        value.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$');
+    }
+
+    // Input: value any. Output: bool. Goal: Validate nullable ISO-8601 string.
+    function isNullableIsoString(value) {
+      return value == null || isIsoString(value);
+    }
+
+    // Input: value any. Output: bool. Goal: Validate 6-digit hexadecimal color code.
+    function isHexColor(value) {
+      return value is string && value.size() == 7 && value.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
+    // Input: None. Output: bool. Goal: Ensure immutable createdAt timestamp cannot be altered on update.
+    function createdAtUnchanged() {
+      return request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Input: data map. Output: bool. Goal: Validate user profile settings and prevent privilege/schema injection.
+    function isValidUserProfile(data) {
+      return data.keys().hasOnly([
+          'email', 'displayName', 'photoURL', 'themePreference',
+          'calendarSettings', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['themePreference', 'createdAt', 'updatedAt']) &&
+        (!('email' in data) || isNullableString(data.email, 254)) &&
+        (!('displayName' in data) || isNullableString(data.displayName, 120)) &&
+        (!('photoURL' in data) || isNullableString(data.photoURL, 512)) &&
+        data.themePreference in ['light', 'dark', 'system'] &&
+        (!('calendarSettings' in data) || (
+          data.calendarSettings is map &&
+          data.calendarSettings.keys().hasOnly(['useDedicatedCalendar', 'dedicatedCalendarName', 'bidirectionalSyncEnabled']) &&
+          data.calendarSettings.useDedicatedCalendar is bool &&
+          data.calendarSettings.dedicatedCalendarName is string &&
+          data.calendarSettings.dedicatedCalendarName.size() >= 1 &&
+          data.calendarSettings.dedicatedCalendarName.size() <= 60 &&
+          data.calendarSettings.bidirectionalSyncEnabled is bool
+        )) &&
+        isIsoString(data.createdAt) &&
+        isIsoString(data.updatedAt);
+    }
+
+    // Input: data map. Output: bool. Goal: Validate category document schema and field limits.
+    function isValidCategory(data) {
+      return data.keys().hasOnly(['id', 'name', 'color', 'icon', 'order', 'createdAt', 'updatedAt']) &&
+        data.keys().hasAll(['name', 'color', 'order', 'createdAt', 'updatedAt']) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        isHexColor(data.color) &&
+        (!('icon' in data) || (data.icon is string && data.icon.size() <= 40)) &&
+        data.order is int && data.order >= 0 && data.order <= 10000 &&
+        isIsoString(data.createdAt) &&
+        isIsoString(data.updatedAt);
+    }
+
+    // Input: data map. Output: bool. Goal: Validate task schema, bounds, enums, and type-specific invariants.
+    function isValidTask(data) {
+      return data.keys().hasOnly([
+          'id', 'title', 'description', 'type', 'categoryId', 'priority', 'status',
+          'subtasks', 'autoCompletionFromSubtasks',
+          'deadlineAt', 'hasDeadlineTime', 'estimatedDurationMinutes',
+          'startAt', 'endAt', 'isAllDay',
+          'completionMode', 'completionPercentage', 'isCompleted',
+          'isRecurring', 'recurrenceRule', 'personalGoalDate',
+          'streakCount', 'bestStreak', 'reminderConfig',
+          'calendarEventId', 'calendarId', 'calendarSyncStatus', 'calendarEtag', 'lastSyncSource',
+          'createdAt', 'updatedAt', 'completedAt', 'lastCompletedAt'
+        ]) &&
+        data.keys().hasAll([
+          'title', 'type', 'priority', 'status', 'subtasks', 'autoCompletionFromSubtasks',
+          'completionMode', 'completionPercentage', 'isCompleted',
+          'isRecurring', 'streakCount', 'bestStreak', 'calendarSyncStatus',
+          'createdAt', 'updatedAt'
+        ]) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 5000)) &&
+        data.type in ['deadline', 'scheduled', 'flexible'] &&
+        (!('categoryId' in data) || isNullableString(data.categoryId, 128)) &&
+        data.priority in ['low', 'medium', 'high', 'urgent'] &&
+        data.status in ['todo', 'in_progress', 'completed', 'archived'] &&
+        data.subtasks is list && data.subtasks.size() <= 100 &&
+        data.autoCompletionFromSubtasks is bool &&
+        (!('deadlineAt' in data) || isNullableIsoString(data.deadlineAt)) &&
+        (!('hasDeadlineTime' in data) || data.hasDeadlineTime is bool) &&
+        (!('estimatedDurationMinutes' in data) || data.estimatedDurationMinutes == null || (data.estimatedDurationMinutes is int && data.estimatedDurationMinutes >= 1 && data.estimatedDurationMinutes <= 525600)) &&
+        (!('startAt' in data) || isNullableIsoString(data.startAt)) &&
+        (!('endAt' in data) || isNullableIsoString(data.endAt)) &&
+        (!('isAllDay' in data) || data.isAllDay is bool) &&
+        data.completionMode in ['percentage', 'binary'] &&
+        data.completionPercentage is int && data.completionPercentage >= 0 && data.completionPercentage <= 100 &&
+        data.isCompleted is bool &&
+        data.isRecurring is bool &&
+        (!('recurrenceRule' in data) || data.recurrenceRule == null || (
+          data.recurrenceRule is map &&
+          data.recurrenceRule.keys().hasOnly(['frequency', 'interval', 'daysOfWeek']) &&
+          data.recurrenceRule.frequency in ['daily', 'weekly', 'monthly', 'custom_days'] &&
+          data.recurrenceRule.interval is int && data.recurrenceRule.interval >= 1 && data.recurrenceRule.interval <= 365
+        )) &&
+        (!('personalGoalDate' in data) || isNullableIsoString(data.personalGoalDate)) &&
+        data.streakCount is int && data.streakCount >= 0 && data.streakCount <= 100000 &&
+        data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 100000 &&
+        (!('reminderConfig' in data) || data.reminderConfig == null || (
+          data.reminderConfig is map &&
+          data.reminderConfig.keys().hasOnly(['enabled', 'offsetMinutesBefore', 'preferredTimeOfDay', 'snoozedUntil']) &&
+          data.reminderConfig.enabled is bool
+        )) &&
+        (!('calendarEventId' in data) || isNullableString(data.calendarEventId, 256)) &&
+        (!('calendarId' in data) || isNullableString(data.calendarId, 256)) &&
+        data.calendarSyncStatus in ['synced', 'pending', 'error', 'not_applicable'] &&
+        (!('calendarEtag' in data) || isNullableString(data.calendarEtag, 256)) &&
+        (!('lastSyncSource' in data) || data.lastSyncSource == null || data.lastSyncSource in ['app', 'calendar', 'api']) &&
+        isIsoString(data.createdAt) &&
+        isIsoString(data.updatedAt) &&
+        (!('completedAt' in data) || isNullableIsoString(data.completedAt)) &&
+        (!('lastCompletedAt' in data) || isNullableIsoString(data.lastCompletedAt)) &&
+        (data.type != 'deadline' || (('deadlineAt' in data) && data.deadlineAt != null)) &&
+        (data.type != 'scheduled' || (('startAt' in data) && data.startAt != null && ('endAt' in data) && data.endAt != null));
+    }
+
+    // Input: data map. Output: bool. Goal: Validate immutable completion history entry.
+    function isValidTaskHistory(data) {
+      return data.keys().hasOnly(['id', 'taskId', 'taskTitle', 'type', 'completedAt', 'streakAfter']) &&
+        data.keys().hasAll(['taskId', 'taskTitle', 'type', 'completedAt', 'streakAfter']) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        data.taskId is string && data.taskId.size() >= 1 && data.taskId.size() <= 128 &&
+        data.taskTitle is string && data.taskTitle.size() >= 1 && data.taskTitle.size() <= 200 &&
+        data.type in ['deadline', 'scheduled', 'flexible'] &&
+        isIsoString(data.completedAt) &&
+        data.streakAfter is int && data.streakAfter >= 0 && data.streakAfter <= 100000;
+    }
+
+    // Input: data map. Output: bool. Goal: Validate widget configuration schema and list bounds.
+    function isValidWidgetConfig(data) {
+      return data.keys().hasOnly([
+          'id', 'name', 'selectedCategoryIds', 'selectedTaskIds', 'excludedTaskIds',
+          'includeCompleted', 'groupBy', 'androidAppWidgetId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll([
+          'name', 'selectedCategoryIds', 'selectedTaskIds', 'excludedTaskIds',
+          'includeCompleted', 'groupBy', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.selectedCategoryIds is list && data.selectedCategoryIds.size() <= 50 &&
+        data.selectedTaskIds is list && data.selectedTaskIds.size() <= 200 &&
+        data.excludedTaskIds is list && data.excludedTaskIds.size() <= 200 &&
+        data.includeCompleted is bool &&
+        data.groupBy in ['urgency', 'category', 'type', 'none'] &&
+        (!('androidAppWidgetId' in data) || data.androidAppWidgetId == null || data.androidAppWidgetId is int) &&
+        isIsoString(data.createdAt) &&
+        isIsoString(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidUserProfile(request.resource.data) && createdAtUnchanged();
+      allow delete: if false;
+
+      match /categories/{categoryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCategory(request.resource.data);
+        allow update: if isOwner(userId) && isValidCategory(request.resource.data) && createdAtUnchanged();
+        allow delete: if isOwner(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidTask(request.resource.data);
+        allow update: if isOwner(userId) && isValidTask(request.resource.data) && createdAtUnchanged();
+        allow delete: if isOwner(userId);
+      }
+
+      match /taskHistory/{historyId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidTaskHistory(request.resource.data);
+        allow update: if false;
+        allow delete: if isOwner(userId);
+      }
+
+      match /widgetConfigs/{widgetId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidWidgetConfig(request.resource.data);
+        allow update: if isOwner(userId) && isValidWidgetConfig(request.resource.data) && createdAtUnchanged();
+        allow delete: if isOwner(userId);
+      }
+
+      // Personal API keys metadata: owner can audit, but creation/revocation must go through Cloud Functions.
+      match /apiKeys/{keyId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+
+      // Server-only encrypted Google Calendar OAuth refresh tokens & sync state.
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Server-only SHA-256 API key lookup table.
+    match /apiKeysIndex/{keyHash} {
+      allow read, write: if false;
+    }
+
+    // Default deny everything else.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

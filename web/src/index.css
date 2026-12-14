@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-brand-primary: #4F46E5;
+  --color-brand-primary-dark: #818CF8;
+  --color-brand-accent: #D97706;
+  --color-brand-accent-dark: #FBBF24;
+  --color-surface-light: #FFFFFF;
+  --color-surface-dark: #111827;
+  --color-bg-light: #F8FAFC;
+  --color-bg-dark: #0B1120;
+}
+
+:root {
+  color-scheme: light dark;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+* {
+  scrollbar-width: thin;
+}
