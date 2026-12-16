@@ -105,6 +105,25 @@ describe('Firestore Security Rules (Isolation & Schema Validation)', () => {
     await assertFails(
       setDoc(doc(aliceDb, 'users/alice/tasks/bad3'), validDeadlineTask({ injectedAdmin: true }))
     );
+    await assertFails(
+      setDoc(doc(aliceDb, 'users/alice/tasks/bad4'), validDeadlineTask({ id: 'wrong-doc-id' }))
+    );
+    await assertFails(
+      setDoc(
+        doc(aliceDb, 'users/alice/tasks/bad5'),
+        validDeadlineTask({
+          reminderConfig: { enabled: true, preferredTimeOfDay: '99:99-oversized-payload' }
+        })
+      )
+    );
+    await assertFails(
+      setDoc(
+        doc(aliceDb, 'users/alice/tasks/bad6'),
+        validDeadlineTask({
+          recurrenceRule: { frequency: 'weekly', interval: 1, daysOfWeek: [0, 1, 2, 3, 4, 5, 6, 7] }
+        })
+      )
+    );
   });
 
   it('completely blocks client access to server-only /private and /apiKeysIndex collections', async () => {
